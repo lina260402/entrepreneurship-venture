@@ -1,0 +1,679 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Heterogeneous Sensor Fusion Visual Demo (Camera + ToF + IMU)</title>
+  <style>
+    :root { --bg:#0b1020; --panel:#121a33; --text:#e7ecff; --muted:#9aa7d1; --line:#24305c; }
+    html, body { height:100%; margin:0; background:var(--bg); color:var(--text); font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto; }
+    .wrap { display:grid; grid-template-columns: 1fr 440px; gap:14px; height:100%; padding:14px; box-sizing:border-box; }
+    canvas { width:100%; height:100%; background: linear-gradient(180deg, #090e1c 0%, #0b1020 100%); border-radius:16px; box-shadow: 0 12px 30px rgba(0,0,0,.25); }
+    .panel { background: var(--panel); border:1px solid var(--line); border-radius:16px; padding:14px; box-shadow: 0 12px 30px rgba(0,0,0,.25); overflow:auto; }
+    h1 { font-size:16px; margin:0 0 10px; letter-spacing:.2px; }
+    .sub { color:var(--muted); font-size:12px; margin-bottom:12px; line-height:1.35; }
+    .row { display:flex; gap:10px; margin:10px 0; }
+    .row > * { flex:1; }
+    label { display:block; font-size:12px; color:var(--muted); margin-bottom:6px; }
+    select, input[type="range"], button {
+      width:100%; box-sizing:border-box; border-radius:12px; border:1px solid var(--line);
+      background:#0d1530; color:var(--text); padding:10px; outline:none;
+    }
+    button { cursor:pointer; }
+    .cards { display:grid; gap:10px; margin-top:10px; }
+    .card { border:1px solid var(--line); border-radius:14px; padding:10px; background:#0d1530; }
+    .card h2 { font-size:12px; margin:0 0 6px; color:#cfe0ff; }
+    .kv { display:grid; grid-template-columns: 1fr auto; gap:6px 10px; font-size:12px; }
+    .k { color:var(--muted); }
+    .pill { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; border:1px solid var(--line); background:#0b1229; }
+    .pill.ok { border-color:#2e6bff55; }
+    .pill.warn { border-color:#ffd24a55; }
+    .pill.bad { border-color:#ff5c5c55; }
+    .pill.best { border-color:#60ffb955; }
+    .hr { height:1px; background:var(--line); margin:12px 0; }
+    .tiny { font-size:11px; color:var(--muted); line-height:1.35; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <canvas id="c"></canvas>
+
+    <div class="panel">
+      <h1>Interactive Sensor Fusion Demo</h1>
+      <div class="sub">
+        Stick figure navigates a hallway. Three heterogeneous sensors (Camera + ToF + IMU) produce separate
+        interpretations, then a fusion strategy chooses the feedback (audio + buzzer/haptic).
+        Use the mode switch to see why some ideas fail — and why <span class="pill best">FSM Decision Fusion</span> is clean.
+      </div>
+
+      <div class="row">
+        <div>
+          <label>Fusion mode</label>
+          <select id="mode">
+            <option value="fsm">✅ Our solution: FSM Decision Fusion (best)</option>
+            <option value="cameraOnly">❌ Camera-only (no distance certainty)</option>
+            <option value="tofOnly">❌ ToF-only (no semantics: what is it?)</option>
+            <option value="imuOnly">❌ IMU-only (no environment perception)</option>
+            <option value="naiveAvg">❌ Naive average (mixes apples + oranges)</option>
+          </select>
+        </div>
+        <div>
+          <label>Scenario</label>
+          <select id="scenario">
+            <option value="chairs">Chairs / static obstacles</option>
+            <option value="people">People crossing</option>
+            <option value="cars">Fast “incoming object”</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="row">
+        <div>
+          <label>Speed</label>
+          <input id="speed" type="range" min="0.6" max="2.2" step="0.1" value="1.2" />
+        </div>
+        <div>
+          <label>Noise</label>
+          <input id="noise" type="range" min="0" max="1" step="0.05" value="0.25" />
+        </div>
+      </div>
+
+      <!-- NEW: Decision stepping controls -->
+      <div class="row">
+        <div>
+          <label>Decision rate (Hz)</label>
+          <input id="decisionHz" type="range" min="0.2" max="5" step="0.2" value="1.0" />
+        </div>
+        <div>
+          <label>Slow-mo (visual)</label>
+          <input id="slowMo" type="range" min="0.2" max="1" step="0.05" value="0.5" />
+        </div>
+      </div>
+
+      <div class="row">
+        <button id="pauseBtn">Pause</button>
+        <button id="stepBtn">Step once</button>
+      </div>
+
+      <div class="row">
+        <button id="spawn">Spawn obstacle now</button>
+      </div>
+
+      <div class="cards">
+        <div class="card">
+          <h2>Per-sensor preprocessing outputs</h2>
+          <div class="kv" id="sensorKV"></div>
+        </div>
+
+        <div class="card">
+          <h2>Fusion decision</h2>
+          <div class="kv" id="fusionKV"></div>
+        </div>
+
+        <div class="card">
+          <h2>Feedback</h2>
+          <div class="kv" id="feedbackKV"></div>
+        </div>
+      </div>
+
+      <div class="hr"></div>
+      <div class="tiny">
+        <div><span class="pill best">Best practice</span> preprocess each sensor independently,
+        fuse at the <b>decision level</b>, then output clear feedback patterns.</div>
+        <div class="hr"></div>
+        <div class="mono tiny">
+          Camera → class/conf/dir (semantics)<br/>
+          ToF → distance + hazard level (urgency)<br/>
+          IMU → turn state (context)<br/>
+          Fusion → action + feedback (audio + haptic/buzzer)
+        </div>
+      </div>
+    </div>
+  </div>
+
+<script>
+(() => {
+  // ===== Canvas + world =====
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+
+  function resize() {
+    const dpr = Math.max(1, window.devicePixelRatio || 1);
+    canvas.width = Math.floor(canvas.clientWidth * dpr);
+    canvas.height = Math.floor(canvas.clientHeight * dpr);
+    ctx.setTransform(dpr,0,0,dpr,0,0);
+  }
+  window.addEventListener('resize', resize);
+
+  // ===== UI =====
+  const modeEl = document.getElementById('mode');
+  const scenarioEl = document.getElementById('scenario');
+  const speedEl = document.getElementById('speed');
+  const noiseEl = document.getElementById('noise');
+  const spawnBtn = document.getElementById('spawn');
+
+  // NEW UI
+  const decisionHzEl = document.getElementById('decisionHz');
+  const slowMoEl = document.getElementById('slowMo');
+  const pauseBtn = document.getElementById('pauseBtn');
+  const stepBtn = document.getElementById('stepBtn');
+
+  const sensorKV = document.getElementById('sensorKV');
+  const fusionKV = document.getElementById('fusionKV');
+  const feedbackKV = document.getElementById('feedbackKV');
+
+  // ===== Pause/Step state =====
+  let paused = false;
+  let stepOnce = false;
+  let lastDecisionT = 0;    // seconds (performance time / 1000)
+  let cachedDecision = null;
+
+  pauseBtn.addEventListener('click', () => {
+    paused = !paused;
+    pauseBtn.textContent = paused ? "Resume" : "Pause";
+  });
+
+  stepBtn.addEventListener('click', () => {
+    paused = true;
+    pauseBtn.textContent = "Resume";
+    stepOnce = true;
+  });
+
+  // ===== Helpers =====
+  const clamp = (v,a,b)=>Math.max(a,Math.min(b,v));
+  const lerp = (a,b,t)=>a+(b-a)*t;
+  const rand = (a,b)=>a + Math.random()*(b-a);
+  const rad = (deg)=>deg*Math.PI/180;
+
+  function nicePill(text, cls) {
+    return `<span class="pill ${cls||'ok'}">${text}</span>`;
+  }
+
+  // ===== World objects =====
+  const W = () => canvas.clientWidth;
+  const H = () => canvas.clientHeight;
+
+  const agent = {
+    x: 160, y: 240,
+    heading: 0,           // radians
+    v: 120,               // px/s
+    yawRate: 0,           // rad/s
+    moving: true,
+  };
+
+  // obstacles: {x,y,r, vx, vy, cls}
+  let obstacles = [];
+
+  function resetWorld() {
+    agent.x = 160; agent.y = H()*0.55; agent.heading = 0; agent.yawRate=0;
+    obstacles = [];
+    for (let i=0;i<3;i++) spawnObstacle(true);
+  }
+
+  function spawnObstacle(initial=false) {
+    const s = scenarioEl.value;
+    const cls = (s === 'chairs') ? 'chair' : (s === 'people' ? 'person' : 'car');
+
+    const x = initial ? rand(W()*0.55, W()*0.95) : rand(W()*0.60, W()*0.98);
+    const y = rand(H()*0.18, H()*0.85);
+    const baseR = (cls==='car') ? 26 : (cls==='person'?20:18);
+    const r = baseR + rand(-2,4);
+
+    let vx = 0, vy = 0;
+    if (s === 'people') {
+      vx = rand(-40, -120);
+      vy = rand(-30, 30);
+    } else if (s === 'cars') {
+      vx = rand(-160, -260);
+      vy = 0;
+    } else {
+      vx = 0; vy = 0;
+    }
+
+    obstacles.push({ x, y, r, vx, vy, cls });
+  }
+
+  // ===== Sensor models (dummy but “explains the concept”) =====
+  const camera = {
+    fov: rad(60),     // cone
+    range: 340,       // px
+  };
+
+  const tof = {
+    maxRange: 320,    // px
+  };
+
+  function applyNoise(val, scale=1) {
+    const n = parseFloat(noiseEl.value);
+    return val + rand(-n, n)*scale;
+  }
+
+  function angleDiff(a,b){
+    let d = a-b;
+    while (d > Math.PI) d -= 2*Math.PI;
+    while (d < -Math.PI) d += 2*Math.PI;
+    return d;
+  }
+
+  function cameraRead() {
+    let best = null;
+    for (const o of obstacles) {
+      const dx = o.x - agent.x, dy = o.y - agent.y;
+      const dist = Math.hypot(dx,dy);
+      if (dist > camera.range) continue;
+
+      const ang = Math.atan2(dy, dx);
+      const rel = angleDiff(ang, agent.heading);
+      if (Math.abs(rel) > camera.fov/2) continue;
+
+      const centerScore = 1 - (Math.abs(rel)/(camera.fov/2));
+      const distScore = 1 - (dist/camera.range);
+      let conf = clamp(0.25 + 0.6*centerScore + 0.4*distScore, 0, 1);
+      conf = clamp(applyNoise(conf, 0.18), 0, 1);
+
+      if (!best || conf > best.conf) {
+        const dir = rel < -rad(10) ? "LEFT" : (rel > rad(10) ? "RIGHT" : "CENTER");
+        best = { cls: o.cls, conf, dir };
+      }
+    }
+    if (best && Math.random() < parseFloat(noiseEl.value)*0.12) return { cls:"none", conf:0, dir:"CENTER" };
+    return best || { cls:"none", conf:0, dir:"CENTER" };
+  }
+
+  function tofRead() {
+    const ux = Math.cos(agent.heading), uy = Math.sin(agent.heading);
+    let bestD = tof.maxRange;
+    for (const o of obstacles) {
+      const px = o.x - agent.x, py = o.y - agent.y;
+      const proj = px*ux + py*uy;
+      if (proj <= 0 || proj > tof.maxRange) continue;
+
+      const perp = Math.abs(px*uy - py*ux);
+      if (perp <= o.r + 6) {
+        bestD = Math.min(bestD, proj - o.r);
+      }
+    }
+    bestD = clamp(applyNoise(bestD, 14), 0, tof.maxRange);
+    return bestD;
+  }
+
+  function imuRead() {
+    const yawRateDeg = (agent.yawRate * 180/Math.PI);
+    const y = applyNoise(yawRateDeg, 8);
+    const moving = agent.moving;
+    return { yawRateDps: y, moving };
+  }
+
+  // ===== Preprocessing decisions =====
+  function obstacleLevelFromToF(d) {
+    const dNorm = d / tof.maxRange;
+    if (d < 70) return { level:"CRITICAL", pill:"bad", dNorm };
+    if (d < 120) return { level:"NEAR", pill:"warn", dNorm };
+    if (d < 200) return { level:"FAR", pill:"ok", dNorm };
+    return { level:"CLEAR", pill:"ok", dNorm };
+  }
+
+  function turnFromIMU(yawRateDps) {
+    if (yawRateDps > 25) return { turn:"RIGHT", pill:"warn" };
+    if (yawRateDps < -25) return { turn:"LEFT", pill:"warn" };
+    return { turn:"STRAIGHT", pill:"ok" };
+  }
+
+  function objectFromCamera(cam) {
+    if (cam.conf < 0.45 || cam.cls === "none") return { label:"none", conf:cam.conf, dir:"UNKNOWN", pill:"ok" };
+    return { label:cam.cls, conf:cam.conf, dir:cam.dir, pill:"best" };
+  }
+
+  // ===== Fusion strategies =====
+  function fuse(mode, camDec, tofDec, imuDec) {
+    const semantic = camDec.label !== "none" ? camDec.label : "obstacle";
+
+    const riskFromToF = () => {
+      if (tofDec.level === "CLEAR") return { risk:"OK", buzzer:"off" };
+      if (tofDec.level === "FAR") return { risk:"CAUTION", buzzer:"soft_pulse" };
+      if (tofDec.level === "NEAR") return { risk:"AVOID", buzzer:"pulse" };
+      return { risk:"STOP", buzzer:"emergency_burst" };
+    };
+
+    const avoidDir = () => {
+      if (camDec.dir === "LEFT") return "move_right";
+      if (camDec.dir === "RIGHT") return "move_left";
+      if (camDec.dir === "CENTER") return "stop";
+      if (imuDec.turn === "RIGHT") return "move_left";
+      if (imuDec.turn === "LEFT") return "move_right";
+      return "stop";
+    };
+
+    if (mode === "cameraOnly") {
+      if (camDec.label === "none") {
+        return {
+          risk:"OK",
+          action:"continue",
+          audio:"(camera-only) I see nothing… but ToF might disagree.",
+          buzzer:"off",
+          critique:"Camera-only fails when distance is critical but detection drops or confidence is low."
+        };
+      }
+      const action = avoidDir();
+      return {
+        risk:"CAUTION",
+        action,
+        audio:`(camera-only) ${semantic} ahead. ${action.replace('_',' ')}.`,
+        buzzer:"soft_pulse",
+        critique:"Camera-only can miss urgent distance; false negatives can cause collisions."
+      };
+    }
+
+    if (mode === "tofOnly") {
+      const base = riskFromToF();
+      let action = (base.risk === "OK") ? "continue" : (base.risk === "CAUTION" ? "continue" : "stop");
+      let audio = base.risk === "OK" ? "" : `(ToF-only) Obstacle at ${Math.round(tof.maxRange*tofDec.dNorm)} units.`;
+      if (base.risk === "AVOID") audio += " Stop or sidestep.";
+      if (base.risk === "STOP") audio = "(ToF-only) STOP! Obstacle very close.";
+      return {
+        risk: base.risk,
+        action,
+        audio,
+        buzzer: base.buzzer,
+        critique:"ToF-only lacks semantics + direction; guidance becomes generic and less intuitive."
+      };
+    }
+
+    if (mode === "imuOnly") {
+      return {
+        risk:"OK",
+        action:"continue",
+        audio:`(IMU-only) You are ${imuDec.turn.toLowerCase()}. No idea what’s ahead.`,
+        buzzer:"off",
+        critique:"IMU-only has zero environmental awareness; cannot prevent collisions."
+      };
+    }
+
+    if (mode === "naiveAvg") {
+      const camScore = camDec.label==="none" ? 0.2 : camDec.conf;
+      const tofScore = 1 - tofDec.dNorm;
+      const imuScore = imuDec.turn==="STRAIGHT" ? 0.2 : 0.6;
+      const mixed = (camScore + tofScore + imuScore)/3;
+
+      let risk = mixed > 0.72 ? "STOP" : (mixed > 0.52 ? "AVOID" : (mixed > 0.32 ? "CAUTION" : "OK"));
+      let buzzer = risk==="STOP"?"emergency_burst":(risk==="AVOID"?"pulse":(risk==="CAUTION"?"soft_pulse":"off"));
+      const action = (risk==="OK")?"continue":(risk==="CAUTION")?"continue":(risk==="AVOID")?avoidDir():"stop";
+      return {
+        risk,
+        action,
+        audio:`(Naive average) mixed_score=${mixed.toFixed(2)} → ${risk}.`,
+        buzzer,
+        critique:"Averaging unrelated sensor outputs is not principled; it can flip decisions unpredictably."
+      };
+    }
+
+    // ✅ FSM decision fusion
+    const base = riskFromToF();
+    if (base.risk === "OK") {
+      if (camDec.label !== "none" && camDec.conf > 0.75) {
+        return { risk:"OK", action:"continue", audio:`${semantic} ahead.`, buzzer:"off", critique:"" };
+      }
+      return { risk:"OK", action:"continue", audio:"", buzzer:"off", critique:"" };
+    }
+
+    let action = (base.risk === "CAUTION") ? "continue" : avoidDir();
+    if (base.risk === "STOP") action = "stop";
+
+    let audio = "";
+    if (base.risk === "CAUTION") audio = `${semantic} ahead.`;
+    if (base.risk === "AVOID") audio = `${semantic} approaching. ${action.replace('_',' ')}.`;
+    if (base.risk === "STOP") audio = `STOP! ${semantic} very close.`;
+
+    if (base.risk !== "OK" && imuDec.turn === "RIGHT" && action === "move_right") action = "move_left";
+    if (base.risk !== "OK" && imuDec.turn === "LEFT" && action === "move_left") action = "move_right";
+
+    return {
+      risk: base.risk,
+      action,
+      audio,
+      buzzer: base.buzzer,
+      critique:"This works because each sensor contributes what it’s best at: urgency (ToF), meaning (camera), context (IMU)."
+    };
+  }
+
+  function riskPill(risk) {
+    if (risk === "OK") return nicePill("OK", "ok");
+    if (risk === "CAUTION") return nicePill("CAUTION", "warn");
+    if (risk === "AVOID") return nicePill("AVOID", "warn");
+    return nicePill("STOP", "bad");
+  }
+
+  // ===== Drawing =====
+  function drawHallway() {
+    const w = W(), h = H();
+    ctx.save();
+    ctx.globalAlpha = 0.9;
+    ctx.strokeStyle = "#20305a";
+    ctx.lineWidth = 2;
+    const top = h*0.15, bot = h*0.90;
+    ctx.beginPath(); ctx.moveTo(60, top); ctx.lineTo(w-40, top); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(60, bot); ctx.lineTo(w-40, bot); ctx.stroke();
+
+    ctx.globalAlpha = 0.25;
+    ctx.strokeStyle = "#1a2650";
+    for (let x=60; x<w-40; x+=60) {
+      ctx.beginPath(); ctx.moveTo(x, top); ctx.lineTo(x, bot); ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function drawObstacle(o) {
+    ctx.save();
+    ctx.globalAlpha = 0.95;
+    ctx.fillStyle = o.cls === "car" ? "#ff5c5c" : (o.cls === "person" ? "#ffd24a" : "#60ffb9");
+    ctx.beginPath();
+    ctx.arc(o.x, o.y, o.r, 0, Math.PI*2);
+    ctx.fill();
+    ctx.globalAlpha = 0.85;
+    ctx.fillStyle = "#0b1020";
+    ctx.font = "12px ui-sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText(o.cls, o.x, o.y+4);
+    ctx.restore();
+  }
+
+  function drawStickFigure() {
+    ctx.save();
+    const x = agent.x, y = agent.y;
+    const headR = 12;
+
+    ctx.strokeStyle = "#cfe0ff";
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(x, y-24, headR, 0, Math.PI*2); ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(x, y-12); ctx.lineTo(x, y+22); ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(x, y); ctx.lineTo(x-14, y+14); ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(x, y); ctx.lineTo(x+14, y+14); ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(x, y+22); ctx.lineTo(x-12, y+44); ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(x, y+22); ctx.lineTo(x+12, y+44); ctx.stroke();
+
+    const hx = x + Math.cos(agent.heading)*32;
+    const hy = y + Math.sin(agent.heading)*32;
+    ctx.strokeStyle = "#60ffb9";
+    ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(hx, hy); ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawCameraFOV() {
+    ctx.save();
+    ctx.globalAlpha = 0.10;
+    ctx.fillStyle = "#60ffb9";
+    ctx.beginPath();
+    ctx.moveTo(agent.x, agent.y);
+    ctx.arc(agent.x, agent.y, camera.range, agent.heading - camera.fov/2, agent.heading + camera.fov/2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawToFRay(dist) {
+    ctx.save();
+    const ux = Math.cos(agent.heading), uy = Math.sin(agent.heading);
+    const endX = agent.x + ux*dist;
+    const endY = agent.y + uy*dist;
+    ctx.strokeStyle = "#ffd24a";
+    ctx.globalAlpha = 0.75;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(agent.x, agent.y);
+    ctx.lineTo(endX, endY);
+    ctx.stroke();
+
+    ctx.fillStyle = "#ffd24a";
+    ctx.beginPath(); ctx.arc(endX, endY, 5, 0, Math.PI*2); ctx.fill();
+    ctx.restore();
+  }
+
+  // ===== World update =====
+  function update(dt) {
+    const speed = parseFloat(speedEl.value);
+
+    const targetY = H()*0.55 + Math.sin(performance.now()/900)*40;
+    const dy = targetY - agent.y;
+    const steer = clamp(dy/260, -0.6, 0.6);
+
+    agent.yawRate = lerp(agent.yawRate, steer*1.4, 0.08);
+    agent.heading += agent.yawRate * dt * speed;
+
+    agent.x += Math.cos(agent.heading) * agent.v * dt * speed;
+    agent.y += Math.sin(agent.heading) * agent.v * dt * speed;
+
+    agent.y = clamp(agent.y, H()*0.18, H()*0.85);
+
+    if (agent.x > W()-70) {
+      agent.x = 120;
+      if (obstacles.length < 5) spawnObstacle(false);
+    }
+
+    for (const o of obstacles) {
+      o.x += o.vx * dt * speed;
+      o.y += o.vy * dt * speed;
+    }
+    obstacles = obstacles.filter(o => o.x > -80 && o.x < W()+120 && o.y > -80 && o.y < H()+120);
+
+    if (obstacles.length < 3) spawnObstacle(false);
+  }
+
+  // ===== NEW: Decision computation separated (rate-limited/stepped) =====
+  function computeDecision() {
+    const camRaw = cameraRead();
+    const tofRaw = tofRead();
+    const imuRaw = imuRead();
+
+    const camDec = objectFromCamera(camRaw);
+    const tofDec = obstacleLevelFromToF(tofRaw);
+    const imuDec = turnFromIMU(imuRaw.yawRateDps);
+
+    const fused = fuse(modeEl.value, camDec, tofDec, imuDec);
+
+    return { camRaw, tofRaw, imuRaw, camDec, tofDec, imuDec, fused };
+  }
+
+  // ===== Render (uses cached decision) =====
+  function render(decision) {
+    const w = W(), h = H();
+    ctx.clearRect(0,0,w,h);
+
+    drawHallway();
+    drawCameraFOV();
+
+    for (const o of obstacles) drawObstacle(o);
+    drawStickFigure();
+
+    if (!decision) return;
+
+    const { camDec, tofRaw, tofDec, imuRaw, imuDec, fused } = decision;
+
+    drawToFRay(clamp(tofRaw, 0, tof.maxRange));
+
+    // HUD
+    ctx.save();
+    ctx.fillStyle = "#e7ecff";
+    ctx.globalAlpha = 0.9;
+    ctx.font = "14px ui-sans-serif";
+    ctx.fillText(`Mode: ${modeEl.options[modeEl.selectedIndex].text}`, 18, 26);
+    ctx.font = "12px ui-sans-serif";
+    ctx.fillStyle = "#9aa7d1";
+    ctx.fillText(`Camera: ${camDec.label} (conf ${camDec.conf.toFixed(2)}) dir=${camDec.dir} | ToF: ${tofDec.level} | IMU: ${imuDec.turn}`, 18, 46);
+    ctx.restore();
+
+    // Panel updates
+    sensorKV.innerHTML = `
+      <div class="k">Camera object</div><div>${camDec.label === "none" ? nicePill("none","ok") : nicePill(camDec.label,"best")} &nbsp; conf=${camDec.conf.toFixed(2)} &nbsp; dir=${camDec.dir}</div>
+      <div class="k">ToF distance</div><div>${Math.round(tofRaw)} px &nbsp; → ${nicePill(tofDec.level, tofDec.level==="CRITICAL"?"bad":(tofDec.level==="NEAR"?"warn":"ok"))}</div>
+      <div class="k">IMU yaw-rate</div><div>${imuRaw.yawRateDps.toFixed(1)} °/s &nbsp; → ${nicePill(imuDec.turn, imuDec.turn==="STRAIGHT"?"ok":"warn")}</div>
+    `;
+
+    fusionKV.innerHTML = `
+      <div class="k">Final risk</div><div>${riskPill(fused.risk)}</div>
+      <div class="k">Action</div><div>${nicePill(fused.action.replace("_"," "), fused.risk==="STOP"?"bad":(fused.risk==="AVOID"?"warn":"ok"))}</div>
+      <div class="k">Why this mode</div><div class="tiny">${fused.critique || "—"}</div>
+    `;
+
+    const buz = fused.buzzer;
+    const buzPill = buz==="off"?nicePill("off","ok"):(buz==="soft_pulse"?nicePill("soft pulse","ok"):(buz==="pulse"?nicePill("pulse","warn"):nicePill("emergency burst","bad")));
+    feedbackKV.innerHTML = `
+      <div class="k">Audio</div><div>${fused.audio ? `"${fused.audio}"` : "—"}</div>
+      <div class="k">Buzzer / Haptic</div><div>${buzPill}</div>
+      <div class="k">Intuition</div><div class="tiny">${fused.risk==="STOP" ? "Immediate stop signal." : (fused.risk==="AVOID" ? "Directional avoidance cue." : (fused.risk==="CAUTION" ? "Awareness cue." : "No distraction."))}</div>
+    `;
+  }
+
+  // ===== Main tick (motion can be slow; decisions step at chosen Hz) =====
+  let lastT = performance.now();
+
+  function tick(t) {
+    const dtRaw = Math.min(0.03, (t - lastT)/1000);
+    lastT = t;
+
+    const slowMo = parseFloat(slowMoEl.value);  // slows motion, not logic
+    const dt = dtRaw * slowMo;
+
+    // motion update
+    if (!paused) update(dt);
+
+    // decision update (stepwise / rate-limited)
+    const hz = parseFloat(decisionHzEl.value);
+    const decisionInterval = 1 / hz;
+
+    const nowSec = t / 1000;
+    const allowDecision =
+      (!paused && (nowSec - lastDecisionT) >= decisionInterval) ||
+      (paused && stepOnce);
+
+    if (allowDecision) {
+      cachedDecision = computeDecision();
+      lastDecisionT = nowSec;
+      stepOnce = false;
+    }
+
+    render(cachedDecision);
+    requestAnimationFrame(tick);
+  }
+
+  // ===== Events =====
+  spawnBtn.addEventListener('click', () => spawnObstacle(false));
+  scenarioEl.addEventListener('change', resetWorld);
+
+  // ===== Boot =====
+  resize();
+  resetWorld();
+  // compute first decision immediately so UI isn't blank
+  cachedDecision = computeDecision();
+  lastDecisionT = performance.now()/1000;
+  requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>
